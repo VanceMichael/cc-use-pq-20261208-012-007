@@ -2,6 +2,12 @@ import { digestHex, identifier, object, quantity } from '../wire/fields.js';
 import { WarehouseDatabase, WarehouseError } from '../warehouse/database.js';
 import { checkWindow, requireShipment } from '../warehouse/intake.js';
 import { requireManifest, type Manifest } from '../warehouse/loading.js';
+import {
+  assertLoadNotInActiveSwap,
+  assertLoadReleaseable,
+  effectiveLoadDigest,
+  noteReleaseForSwap,
+} from '../warehouse/swap.js';
 import { decodeReceipt, encodeReceipt, type CartonEvidence } from './receipt.js';
 
 type Confirmation = { digest: string; seal: string; at: number };
@@ -16,8 +22,10 @@ function confirmation(input: Record<string, unknown>): Confirmation {
   };
 }
 
-function matchLoad(load: Manifest, check: Confirmation): void {
-  if (load.digest !== check.digest || load.seal !== check.seal) {
+function matchLoad(load: Manifest, check: Confirmation, expectedDigest: string = load.digest): void {
+  // 对调完成后签放可使用对调修订摘要；旧交接包摘要仍作为封签登记凭据被接受。
+  if (load.seal !== check.seal
+    || (check.digest !== expectedDigest && check.digest !== load.digest)) {
     throw new WarehouseError('LOAD_EVIDENCE', '封签或装柜包摘要与在库申报不符', { loadId: load.packet });
   }
   if (check.at < load.issued_at) {
@@ -37,6 +45,7 @@ export function cancelLoad(db: WarehouseDatabase, shipmentId: string, loadId: st
     if (load.released_at !== null) {
       throw new WarehouseError('ALREADY_RELEASED', '已签放的柜不能撤销装柜', { loadId });
     }
+    assertLoadNotInActiveSwap(db, shipmentId, loadId);
     if (load.canceled_at !== null) {
       if (check.at !== load.canceled_at) {
         throw new WarehouseError('ALREADY_CANCELED', '装柜已有不同的撤销时间', { loadId });
@@ -58,10 +67,13 @@ export function confirmRelease(db: WarehouseDatabase, shipmentId: string, loadId
   return db.transaction(() => {
     const shipment = requireShipment(db, shipmentId);
     const load = requireManifest(db, shipmentId, loadId);
-    matchLoad(load, check);
     if (load.canceled_at !== null) {
       throw new WarehouseError('LOAD_CANCELED', '已撤销的装柜不能签放', { loadId });
     }
+    // 两柜调换未完成两侧封签核对时，任一柜都不能产生可放行结果。
+    const swap = assertLoadReleaseable(db, shipmentId, loadId);
+    const evidenceDigest = effectiveLoadDigest(swap, loadId, load.digest);
+    matchLoad(load, check, evidenceDigest);
     const existing = db.one<SavedRelease>(
       'SELECT * FROM releases WHERE shipment = ? AND load = ?', shipmentId, loadId,
     );
@@ -89,12 +101,13 @@ export function confirmRelease(db: WarehouseDatabase, shipmentId: string, loadId
     }
     const receipt = encodeReceipt({
       shipmentId, loadId, destination: shipment.destination, containerId: load.container,
-      seal: load.seal, loadDigest: load.digest, operator, confirmedAt: check.at, grams: load.grams, cartons,
+      seal: load.seal, loadDigest: evidenceDigest, operator, confirmedAt: check.at, grams: load.grams, cartons,
     });
     const digest = receipt.subarray(-32).toString('hex');
     db.sql.prepare(`
       INSERT INTO releases (shipment, load, operator, confirmed_at, digest, body) VALUES (?, ?, ?, ?, ?, ?)
     `).run(shipmentId, loadId, operator, check.at, digest, receipt);
+    noteReleaseForSwap(db, shipmentId, loadId, check.at);
     return { outcome: 'released', digest, confirmedAt: check.at };
   });
 }

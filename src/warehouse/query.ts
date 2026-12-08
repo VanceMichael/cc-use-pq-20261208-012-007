@@ -1,7 +1,27 @@
 import { identifier, quantity } from '../wire/fields.js';
+import type { Grade } from '../wire/packets.js';
 import { WarehouseDatabase, WarehouseError } from './database.js';
 import { requireShipment } from './intake.js';
 import { requireManifest } from './loading.js';
+import { cartonSwapBrief, effectiveLoadDigest, findSwapForLoad, swapBriefForLoad } from './swap.js';
+
+type CartonRow = {
+  id: string; grade: Grade; grams: number; packet: string;
+  digest: string; active_load: string | null;
+};
+
+type PortionRow = {
+  bin: string; count: number; grams: number;
+  orchard: string; packet: string; digest: string;
+};
+
+type LoadSlotRow = {
+  position: number; carton: string; grams: number; grade: Grade; packing_packet: string;
+};
+
+type SwapCountRow = {
+  total: number; pending: number; verified: number; completed: number; closed: number;
+};
 
 const LISTS = {
   bins: `
@@ -45,6 +65,14 @@ export function shipmentSummary(db: WarehouseDatabase, id: string) {
       SELECT (SELECT count(*) FROM loads WHERE shipment = ? AND canceled_at IS NULL) AS active,
              (SELECT count(*) FROM releases WHERE shipment = ?) AS released
     `, id, id),
+    swaps: db.one<SwapCountRow>(`
+      SELECT count(*) AS total,
+             coalesce(sum(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+             coalesce(sum(CASE WHEN status = 'verified' THEN 1 ELSE 0 END), 0) AS verified,
+             coalesce(sum(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS completed,
+             coalesce(sum(CASE WHEN status IN ('rejected','canceled') THEN 1 ELSE 0 END), 0) AS closed
+      FROM swaps WHERE shipment = ?
+    `, id),
   }), true);
 }
 
@@ -66,7 +94,7 @@ export function listShipment(db: WarehouseDatabase, shipment: string, collection
 
 export function cartonDetail(db: WarehouseDatabase, shipmentId: string, cartonId: string) {
   return db.transaction(() => {
-    const carton = db.one(`
+    const carton = db.one<CartonRow>(`
       SELECT c.id, c.grade, c.grams, c.packet, p.digest, a.load AS active_load
       FROM cartons c JOIN packets p ON p.shipment = c.shipment AND p.id = c.packet
       LEFT JOIN carton_claims a ON a.shipment = c.shipment AND a.carton = c.id
@@ -75,25 +103,33 @@ export function cartonDetail(db: WarehouseDatabase, shipmentId: string, cartonId
     if (!carton) {
       throw new WarehouseError('CARTON_UNKNOWN', '箱号尚未入账', { shipmentId, cartonId }, 404);
     }
-    const portions = db.all(`
+    const portions = db.all<PortionRow>(`
       SELECT s.bin, s.count, s.grams, b.orchard, b.packet, p.digest
       FROM portions s JOIN bins b ON b.shipment = s.shipment AND b.id = s.bin
       JOIN packets p ON p.shipment = b.shipment AND p.id = b.packet
       WHERE s.shipment = ? AND s.carton = ? ORDER BY s.bin
     `, shipmentId, cartonId);
-    return { carton, portions };
+    return { carton, portions, swap: cartonSwapBrief(db, shipmentId, cartonId) };
   }, true);
 }
 
 export function loadDetail(db: WarehouseDatabase, shipmentId: string, loadId: string) {
   return db.transaction(() => {
     const load = requireManifest(db, shipmentId, loadId);
-    const slots = db.all(`
+    const slots = db.all<LoadSlotRow>(`
       SELECT s.position, s.carton, s.grams, c.grade, c.packet AS packing_packet
       FROM slots s JOIN cartons c ON c.shipment = s.shipment AND c.id = s.carton
       WHERE s.shipment = ? AND s.load = ? ORDER BY s.position
     `, shipmentId, loadId);
     const status = load.released_at !== null ? 'released' : load.canceled_at !== null ? 'canceled' : 'staged';
-    return { load, status, slots };
+    const swapRow = findSwapForLoad(db, shipmentId, loadId);
+    const evidenceDigest = effectiveLoadDigest(swapRow, loadId, load.digest);
+    return {
+      load,
+      status,
+      slots,
+      evidence: { digest: evidenceDigest, revised: evidenceDigest !== load.digest },
+      swap: swapBriefForLoad(db, shipmentId, loadId),
+    };
   }, true);
 }

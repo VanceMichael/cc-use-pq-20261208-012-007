@@ -7,6 +7,7 @@ import { ingest, registerShipment } from '../warehouse/intake.js';
 import { cartonDetail, listShipment, loadDetail, shipmentSummary, type Collection } from '../warehouse/query.js';
 import { cancelLoad, confirmRelease, issuedReceipt } from '../dispatch/release.js';
 import { decodeReceipt } from '../dispatch/receipt.js';
+import { cancelSwap, createSwap, getSwap, listSwaps, rejectSwap, verifySwapSide } from '../warehouse/swap.js';
 
 type Payload = { status: number; result: unknown; binary?: never }
   | { status: number; binary: Buffer; result?: never };
@@ -24,6 +25,8 @@ type Routes =
   | { type: 'list'; shipment: string; collection: Collection }
   | { type: 'carton'; shipment: string; carton: string }
   | { type: 'load'; shipment: string; load: string; action: 'view' | 'cancel' | 'release' | 'receipt' }
+  | { type: 'swaps'; shipment: string }
+  | { type: 'swap'; shipment: string; swap: string; action: 'view' | 'verify' | 'reject' | 'cancel' }
   | { type: 'verify' };
 
 class RequestError extends Error {
@@ -44,6 +47,21 @@ function route(url: URL): Routes {
   }
   const shipment = identifier(rawShipment, 'shipment');
   if (group === undefined) return { type: 'summary', shipment };
+  if (group === 'swaps') {
+    if (child === undefined || child === '') return { type: 'swaps', shipment };
+    const swapId = identifier(child, 'swapId');
+    if (final === undefined) return { type: 'swap', shipment, swap: swapId, action: 'view' };
+    const action = final === 'verify' || final === 'check' || final === 'seal-check'
+      ? 'verify'
+      : final === 'reject' || final === 'refuse'
+        ? 'reject'
+        : final === 'cancel'
+          ? 'cancel'
+          : null;
+    if (action && extra.length === 0) {
+      return { type: 'swap', shipment, swap: swapId, action };
+    }
+  }
   if (child === undefined && collections.has(group as Collection)) {
     return { type: 'list', shipment, collection: group as Collection };
   }
@@ -71,10 +89,14 @@ function ensureQuery(url: URL, keys: readonly string[]): void {
   }
 }
 
-function method(endpoint: Routes): 'GET' | 'POST' {
-  if (endpoint.type === 'packet' || endpoint.type === 'verify' || endpoint.type === 'register') return 'POST';
-  if (endpoint.type === 'load' && (endpoint.action === 'cancel' || endpoint.action === 'release')) return 'POST';
-  return 'GET';
+function allowedMethods(endpoint: Routes): string[] {
+  if (endpoint.type === 'packet' || endpoint.type === 'verify' || endpoint.type === 'register') return ['POST'];
+  if (endpoint.type === 'swaps') return ['GET', 'POST'];
+  if (endpoint.type === 'swap') return endpoint.action === 'view' ? ['GET'] : ['POST'];
+  if (endpoint.type === 'load') {
+    return endpoint.action === 'cancel' || endpoint.action === 'release' ? ['POST'] : ['GET'];
+  }
+  return ['GET'];
 }
 
 function respond(res: ServerResponse, payload: Payload, allow?: string): void {
@@ -155,6 +177,13 @@ function readOperation(endpoint: Routes, url: URL, db: WarehouseDatabase): Paylo
       return endpoint.action === 'receipt'
         ? { status: 200, binary: issuedReceipt(db, endpoint.shipment, endpoint.load) }
         : { status: 200, result: loadDetail(db, endpoint.shipment, endpoint.load) };
+    case 'swaps':
+      return { status: 200, result: listSwaps(db, endpoint.shipment, url.searchParams) };
+    case 'swap':
+      if (endpoint.action === 'view') {
+        return { status: 200, result: getSwap(db, endpoint.shipment, endpoint.swap) };
+      }
+      throw new RequestError(405, 'METHOD', '使用该入口支持的方法');
     default:
       throw new RequestError(405, 'METHOD', '使用该入口支持的方法');
   }
@@ -171,6 +200,23 @@ function writeOperation(endpoint: Routes, bytes: Buffer, db: WarehouseDatabase):
       return { status: 200, result: decodeReceipt(bytes) };
     case 'register':
       return { status: 201, result: registerShipment(db, decodeJSON(bytes)) };
+    case 'swaps': {
+      const result = createSwap(db, endpoint.shipment, decodeJSON(bytes));
+      return { status: result.outcome === 'duplicate' ? 200 : 201, result };
+    }
+    case 'swap': {
+      const input = decodeJSON(bytes);
+      if (endpoint.action === 'verify') {
+        return { status: 200, result: verifySwapSide(db, endpoint.shipment, endpoint.swap, input) };
+      }
+      if (endpoint.action === 'reject') {
+        return { status: 200, result: rejectSwap(db, endpoint.shipment, endpoint.swap, input) };
+      }
+      if (endpoint.action === 'cancel') {
+        return { status: 200, result: cancelSwap(db, endpoint.shipment, endpoint.swap, input) };
+      }
+      throw new RequestError(405, 'METHOD', '使用该入口支持的方法');
+    }
     case 'load': {
       const input = decodeJSON(bytes);
       if (endpoint.action === 'cancel') {
@@ -192,14 +238,19 @@ export function createQuayServer(db: WarehouseDatabase, maxUploads = DEFAULT_UPL
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const endpoint = route(url);
-    const supported = method(endpoint);
-    if (req.method !== supported) {
+    const supported = allowedMethods(endpoint);
+    if (!supported.includes(req.method ?? '')) {
       req.resume();
-      respond(res, { status: 405, result: { code: 'METHOD', message: '使用该入口支持的方法' } }, supported);
+      respond(res, { status: 405, result: { code: 'METHOD', message: '使用该入口支持的方法' } }, supported.join(', '));
       return;
     }
-    ensureQuery(url, endpoint.type === 'list' ? ['after', 'limit'] : []);
-    if (supported === 'GET') {
+    const queryKeys = endpoint.type === 'list'
+      ? ['after', 'limit']
+      : endpoint.type === 'swaps'
+        ? ['after', 'limit', 'carton', 'load', 'status']
+        : [];
+    ensureQuery(url, queryKeys);
+    if (req.method === 'GET') {
       respond(res, readOperation(endpoint, url, db));
       return;
     }

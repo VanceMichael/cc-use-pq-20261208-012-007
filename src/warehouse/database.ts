@@ -68,14 +68,96 @@ const SCHEMA = `
     PRIMARY KEY (shipment, load),
     FOREIGN KEY (shipment, load) REFERENCES loads(shipment, packet)
   ) STRICT;
-  PRAGMA user_version = 1;
+  CREATE TABLE swaps (
+    shipment TEXT NOT NULL REFERENCES shipments(id),
+    id TEXT NOT NULL,
+    load_a TEXT NOT NULL,
+    load_b TEXT NOT NULL,
+    carton_a TEXT NOT NULL,
+    carton_b TEXT NOT NULL,
+    position_a INTEGER NOT NULL,
+    position_b INTEGER NOT NULL,
+    operator TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','verified','completed','rejected','canceled')),
+    checked_a INTEGER,
+    checked_b INTEGER,
+    check_a_operator TEXT,
+    check_b_operator TEXT,
+    check_a_seal TEXT,
+    check_b_seal TEXT,
+    check_a_digest TEXT,
+    check_b_digest TEXT,
+    check_a_evidence TEXT,
+    check_b_evidence TEXT,
+    verified_at INTEGER,
+    closed_at INTEGER,
+    rejected_at INTEGER,
+    reject_side TEXT CHECK (reject_side IN ('A','B')),
+    reject_reason TEXT,
+    reversed_at INTEGER,
+    digest_a TEXT,
+    digest_b TEXT,
+    PRIMARY KEY (shipment, id),
+    FOREIGN KEY (shipment, load_a) REFERENCES loads(shipment, packet),
+    FOREIGN KEY (shipment, load_b) REFERENCES loads(shipment, packet),
+    FOREIGN KEY (shipment, carton_a) REFERENCES cartons(shipment, id),
+    FOREIGN KEY (shipment, carton_b) REFERENCES cartons(shipment, id)
+  ) STRICT;
+  CREATE INDEX swap_carton_a ON swaps(shipment, carton_a);
+  CREATE INDEX swap_carton_b ON swaps(shipment, carton_b);
+  CREATE INDEX swap_loads ON swaps(shipment, load_a, load_b);
+  PRAGMA user_version = 2;
+`;
+
+const MIGRATION_V2 = `
+  CREATE TABLE swaps (
+    shipment TEXT NOT NULL REFERENCES shipments(id),
+    id TEXT NOT NULL,
+    load_a TEXT NOT NULL,
+    load_b TEXT NOT NULL,
+    carton_a TEXT NOT NULL,
+    carton_b TEXT NOT NULL,
+    position_a INTEGER NOT NULL,
+    position_b INTEGER NOT NULL,
+    operator TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','verified','completed','rejected','canceled')),
+    checked_a INTEGER,
+    checked_b INTEGER,
+    check_a_operator TEXT,
+    check_b_operator TEXT,
+    check_a_seal TEXT,
+    check_b_seal TEXT,
+    check_a_digest TEXT,
+    check_b_digest TEXT,
+    check_a_evidence TEXT,
+    check_b_evidence TEXT,
+    verified_at INTEGER,
+    closed_at INTEGER,
+    rejected_at INTEGER,
+    reject_side TEXT CHECK (reject_side IN ('A','B')),
+    reject_reason TEXT,
+    reversed_at INTEGER,
+    digest_a TEXT,
+    digest_b TEXT,
+    PRIMARY KEY (shipment, id),
+    FOREIGN KEY (shipment, load_a) REFERENCES loads(shipment, packet),
+    FOREIGN KEY (shipment, load_b) REFERENCES loads(shipment, packet),
+    FOREIGN KEY (shipment, carton_a) REFERENCES cartons(shipment, id),
+    FOREIGN KEY (shipment, carton_b) REFERENCES cartons(shipment, id)
+  ) STRICT;
+  CREATE INDEX swap_carton_a ON swaps(shipment, carton_a);
+  CREATE INDEX swap_carton_b ON swaps(shipment, carton_b);
+  CREATE INDEX swap_loads ON swaps(shipment, load_a, load_b);
+  PRAGMA user_version = 2;
 `;
 
 export class WarehouseError extends Error {
   constructor(
     public readonly code: string,
     message: string,
-    public readonly context: Record<string, string | number> = {},
+    public readonly context: Record<string, unknown> = {},
     public readonly status = 409,
   ) {
     super(message);
@@ -99,7 +181,9 @@ export class WarehouseDatabase {
         const version = this.one<{ user_version: number }>('PRAGMA user_version')?.user_version;
         if (version === 0) {
           this.sql.exec(SCHEMA);
-        } else if (version !== 1) {
+        } else if (version === 1) {
+          this.sql.exec(MIGRATION_V2);
+        } else if (version !== 2) {
           throw new WarehouseError('SCHEMA_VERSION', '仓储数据文件版本不受支持', {}, 500);
         }
       });
